@@ -1,0 +1,449 @@
+#include "MK64F12.h"
+ #include <stdlib.h>
+
+#define LATCH_PIN  23  // PTB23
+ #define CLOCK_PIN  3   // PTC3
+ #define DATA_PIN   12  // PTC12
+ #define BUZZER_PIN 1   // PTA1 (Buzzer บน Shield)
+
+#define BUTTON_1   3   // PTB3
+ #define BUTTON_2   10  // PTB10
+ #define BUTTON_3   11  // PTB11
+
+#define LED1_PIN   1   // PTD1
+ #define LED2_PIN   3   // PTD3
+ #define LED3_PIN   2   // PTD2
+ #define LED4_PIN   0   // PTD0
+
+#define RGB_RED_PIN   22 // PTB22
+ #define RGB_GREEN_PIN 26 // PTE26
+ #define RGB_BLUE_PIN  21 // PTB21
+
+// กำหนดความถี่ของโน้ตเพลงประกอบ (ทำนอง Axel F)
+ #define NOTE_A5   880U   // ความถี่โน้ต A5 เท่ากับ 880 Hz
+ #define NOTE_C6   1047U  // ความถี่โน้ต C6 เท่ากับ 1047 Hz
+ #define NOTE_D6   1175U  // ความถี่โน้ต D6 เท่ากับ 1175 Hz
+ #define NOTE_E6   1319U  // ความถี่โน้ต E6 เท่ากับ 1319 Hz
+ #define NOTE_F6   1397U  // ความถี่โน้ต F6 เท่ากับ 1397 Hz
+ #define NOTE_G6   1568U  // ความถี่โน้ต G6 เท่ากับ 1568 Hz
+ #define NOTE_A6   1760U  // ความถี่โน้ต A6 เท่ากับ 1760 Hz
+ #define NOTE_AS6  1865U  // โน้ต A#6 หรือ Bb6 มีความถี่ 1865 Hz
+ #define NOTE_D7   2349U  // ความถี่โน้ต D7 เท่ากับ 2349 Hz
+
+typedef struct {
+     uint16_t hz;
+     uint16_t ms;
+ } NoteData;
+
+// ตารางโน้ตเพลงประกอบเกม ใช้ทำนอง Crazy Frog - Axel F โดยกำหนดระยะเวลาเสียงและช่วงเว้นจังหวะ
+ static const NoteData song[] = {
+     // ท่อนที่ 1: ลำดับโน้ต D - F - D - D - G - D - C
+     {NOTE_D6, 300}, {NOTE_F6, 225}, {NOTE_D6, 150}, {NOTE_D6, 110},
+     {NOTE_G6, 225}, {NOTE_D6, 225}, {NOTE_C6, 225},
+
+    // ท่อนที่ 2: ลำดับโน้ต D - A - D - D - Bb - A - F
+     {NOTE_D6, 300}, {NOTE_A6, 225}, {NOTE_D6, 150}, {NOTE_D6, 110},
+     {NOTE_AS6, 225}, {NOTE_A6, 225}, {NOTE_F6, 225},
+
+    // ท่อนที่ 3 (ท่อนจบเพลง): ลำดับโน้ต D - A - D7 - D - C - C - A5 - E - D
+     {NOTE_D6, 225}, {NOTE_A6, 225}, {NOTE_D7, 225}, {NOTE_D6, 110},
+     {NOTE_C6, 225}, {NOTE_C6, 110}, {NOTE_A5, 225}, {NOTE_E6, 225},
+     {NOTE_D6, 700}
+ };
+ #define SONG_LEN (sizeof(song) / sizeof(song[0]))
+
+// กำหนดรูปแบบตัวเลขและตัวอักษรที่ใช้แสดงผล: 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, J, Q, K, A
+ const uint8_t numMap[] = {0xF9, 0xA4, 0xB0, 0x99, 0x92, 0x82, 0xF8, 0x80, 0x90, 0xC0, 
+                           0xE1, 0x98, 0x89, 0x88}; 
+ const uint8_t digitMap[] = {0x01, 0x02, 0x04, 0x08}; 
+ const uint8_t ledPins[] = {LED1_PIN, LED2_PIN, LED3_PIN, LED4_PIN};
+
+uint8_t final_digits[4]   = {0, 0, 0, 0}; 
+ uint8_t current_digits[4] = {0, 0, 0, 0}; 
+ uint8_t locked[4] = {1, 1, 1, 1};         
+ uint8_t win_rate = 0;
+
+uint8_t result_state = 0;
+ uint32_t result_timer = 0;
+
+// ตัวแปรสำหรับจัดการเวลาและเสียงด้วย (SysTick + PIT1)
+ static volatile uint32_t musicMs = 0U;
+ static volatile uint8_t toneOn = 0U, toneLevel = 0U;
+ static uint32_t noteStart = 0U, sfxStart = 0U;
+ static uint8_t songPlaying = 0U, songIndex = 0U;
+ static uint8_t sfxType = 0U;
+
+void SysTick_Handler(void) { musicMs++; }
+ static uint32_t NowMs(void) { return musicMs; }
+
+void delay_short(volatile uint32_t count) {
+     while (count--) { __NOP(); }
+ }
+
+static void BuzzerOff(void) {
+     PTA->PDDR &= ~(1U << BUZZER_PIN); 
+ }
+
+static void BuzzerOn(void) {
+     PTA->PCOR = (1U << BUZZER_PIN);
+     PTA->PDDR |= (1U << BUZZER_PIN);  
+ }
+
+/* PIT1: ใช้สร้างสัญญาณเสียงแบบ Square-Wave */
+ static void StopTone(void) {
+     PIT->CHANNEL[1].TCTRL = 0U;
+     PIT->CHANNEL[1].TFLG  = PIT_TFLG_TIF_MASK;
+     toneOn = toneLevel = 0U;
+     BuzzerOff();
+ }
+
+static void StartTone(uint32_t hz) {
+     uint32_t ticks;
+     StopTone();
+     if (!hz) return;
+     ticks = (SystemCoreClock / 2U) / (hz * 2U);
+     if (ticks < 2U) ticks = 2U;
+     PIT->CHANNEL[1].LDVAL = ticks - 1U;
+     PIT->CHANNEL[1].TFLG  = PIT_TFLG_TIF_MASK;
+     toneOn = 1U;
+     PIT->CHANNEL[1].TCTRL = PIT_TCTRL_TIE_MASK | PIT_TCTRL_TEN_MASK;
+ }
+
+void PIT1_IRQHandler(void) {
+     if (PIT->CHANNEL[1].TFLG & PIT_TFLG_TIF_MASK) {
+         PIT->CHANNEL[1].TFLG = PIT_TFLG_TIF_MASK;
+         if (toneOn) {
+             if (toneLevel) BuzzerOff();
+             else BuzzerOn();
+             toneLevel ^= 1U;
+         }
+     }
+ }
+
+/* เริ่มเล่นเพลง โดยเปิดเสียง 75% และเว้นช่วงเงียบ 25% ของระยะเวลาโน้ตแต่ละตัว */
+ static void StartSong(void) {
+     sfxType = 0U;
+     songIndex = 0U;
+     songPlaying = 1U;
+     noteStart = NowMs();
+     StartTone(song[0].hz);
+ }
+
+static void UpdateSong(void) {
+     uint32_t t;
+     if (!songPlaying) return;
+     t = (uint32_t)(NowMs() - noteStart);
+     if (t >= (song[songIndex].ms * 75U) / 100U && toneOn) {
+         StopTone();
+     }
+     if (t >= song[songIndex].ms) {
+         StopTone();
+         songIndex++;
+         if (songIndex >= SONG_LEN) {
+             songPlaying = 0U;
+             return;
+         }
+         noteStart = NowMs();
+         StartTone(song[songIndex].hz);
+     }
+ }
+
+/* เล่นเสียงประกอบตามประเภทเสียงที่กำหนด เช่น เสียงระหว่างหมุนและเสียงเมื่อหยุดหลัก */
+ static void PlaySfx(uint8_t type) {
+     if (songPlaying) return;
+     sfxType = type;
+     sfxStart = NowMs();
+     if (type == 1U) {
+         StartTone(523U);
+     } else if (type == 2U) {
+         StartTone(1319U);
+     }
+ }
+
+static void UpdateSfx(void) {
+     uint32_t t;
+     if (!sfxType || songPlaying) return;
+     t = (uint32_t)(NowMs() - sfxStart);
+     if ((sfxType == 1U && t >= 20U) || (sfxType == 2U && t >= 90U)) {
+         StopTone();
+         sfxType = 0U;
+     }
+ }
+
+void shift_out(uint8_t data) {
+     for (int i = 0; i < 8; i++) {
+         if (data & 0x80) PTC->PSOR = (1 << DATA_PIN);
+         else PTC->PCOR = (1 << DATA_PIN);
+         data <<= 1;
+         PTC->PSOR = (1 << CLOCK_PIN);
+         PTC->PCOR = (1 << CLOCK_PIN);
+     }
+ }
+
+void update_rate_rgb() {
+     PTB->PSOR = (1 << RGB_RED_PIN) | (1 << RGB_BLUE_PIN);
+     PTE->PSOR = (1 << RGB_GREEN_PIN);
+
+    if (win_rate == 0) {
+         PTB->PCOR = (1 << RGB_RED_PIN); 
+     } else if (win_rate == 1) {
+         PTB->PCOR = (1 << RGB_RED_PIN); 
+         PTE->PCOR = (1 << RGB_GREEN_PIN); 
+     } else if (win_rate == 2) {
+         PTE->PCOR = (1 << RGB_GREEN_PIN); 
+     } else if (win_rate == 3) {
+         PTE->PCOR = (1 << RGB_GREEN_PIN); 
+         PTB->PCOR = (1 << RGB_BLUE_PIN);
+     } else if (win_rate == 4) {
+         PTB->PCOR = (1 << RGB_RED_PIN) | (1 << RGB_BLUE_PIN); 
+         PTE->PCOR = (1 << RGB_GREEN_PIN); 
+     }
+ }
+
+int main(void) {
+     SystemCoreClockUpdate();
+     SysTick_Config(SystemCoreClock / 1000U);
+
+    SIM->SCGC5 |= SIM_SCGC5_PORTA_MASK | SIM_SCGC5_PORTB_MASK | 
+                   SIM_SCGC5_PORTC_MASK | SIM_SCGC5_PORTD_MASK | SIM_SCGC5_PORTE_MASK;
+     SIM->SCGC6 |= SIM_SCGC6_PIT_MASK;
+
+    PORTA->PCR[BUZZER_PIN] = PORT_PCR_MUX(1);
+     PTA->PCOR = (1 << BUZZER_PIN);
+     BuzzerOff();
+
+    PORTC->PCR[CLOCK_PIN]  = PORT_PCR_MUX(1);
+     PORTC->PCR[DATA_PIN]   = PORT_PCR_MUX(1);
+     PORTB->PCR[LATCH_PIN]  = PORT_PCR_MUX(1);
+
+     PORTB->PCR[BUTTON_1] = PORT_PCR_MUX(1) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+     PORTB->PCR[BUTTON_2] = PORT_PCR_MUX(1) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+     PORTB->PCR[BUTTON_3] = PORT_PCR_MUX(1) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+
+    PORTD->PCR[LED1_PIN] = PORT_PCR_MUX(1);
+     PORTD->PCR[LED2_PIN] = PORT_PCR_MUX(1);
+     PORTD->PCR[LED3_PIN] = PORT_PCR_MUX(1);
+     PORTD->PCR[LED4_PIN] = PORT_PCR_MUX(1);
+
+    PORTB->PCR[RGB_RED_PIN]   = PORT_PCR_MUX(1);
+     PORTB->PCR[RGB_BLUE_PIN]  = PORT_PCR_MUX(1);
+     PORTE->PCR[RGB_GREEN_PIN] = PORT_PCR_MUX(1);
+
+    PTB->PDDR |= (1 << LATCH_PIN) | (1 << RGB_RED_PIN) | (1 << RGB_BLUE_PIN);
+     PTC->PDDR |= (1 << CLOCK_PIN) | (1 << DATA_PIN);
+     PTB->PDDR &= ~((1 << BUTTON_1) | (1 << BUTTON_2) | (1 << BUTTON_3));
+     PTD->PDDR |= (1 << LED1_PIN) | (1 << LED2_PIN) | (1 << LED3_PIN) | (1 << LED4_PIN);
+     PTE->PDDR |= (1 << RGB_GREEN_PIN);
+
+    PIT->MCR = 0U;
+     PIT->CHANNEL[1].TCTRL = 0U;
+     PIT->CHANNEL[1].TFLG  = PIT_TFLG_TIF_MASK;
+     NVIC_EnableIRQ(PIT1_IRQn);
+
+    PTD->PSOR = (1 << LED1_PIN) | (1 << LED2_PIN) | (1 << LED3_PIN) | (1 << LED4_PIN);
+     update_rate_rgb();
+
+    uint8_t last_b1 = 1, last_b2 = 1, last_b3 = 1; 
+     uint8_t is_animating = 0, anim_stage = 0;
+     uint32_t anim_counter = 0, roll_counter = 0;
+     uint8_t led_blink_state = 0; 
+     uint8_t display_bytes[4];
+
+    while (1) {
+         uint8_t cur_b1 = (PTB->PDIR & (1 << BUTTON_1)) ? 1 : 0;
+         uint8_t cur_b2 = (PTB->PDIR & (1 << BUTTON_2)) ? 1 : 0;
+         uint8_t cur_b3 = (PTB->PDIR & (1 << BUTTON_3)) ? 1 : 0;
+
+         if (!is_animating) {
+             if (last_b2 == 1 && cur_b2 == 0) { 
+                 if (win_rate < 4) win_rate++;
+                 update_rate_rgb();
+             }
+             if (last_b3 == 1 && cur_b3 == 0) { 
+                 if (win_rate > 0) win_rate--;
+                 update_rate_rgb();
+             }
+         }
+
+        if (last_b1 == 1 && cur_b1 == 0) {
+             result_state = 0; 
+             result_timer = 0;
+             songPlaying = 0U;
+             sfxType = 0U;
+             StopTone();
+
+            int rigged_chance = 0;
+             if (win_rate == 1) rigged_chance = 15;
+             else if (win_rate == 2) rigged_chance = 35;
+             else if (win_rate == 3) rigged_chance = 60;
+             else if (win_rate == 4) rigged_chance = 85;
+
+            if ((rand() % 100) < rigged_chance) {
+                 if (rand() % 2 == 0) { 
+                     uint8_t c = rand() % 14;
+                     for (int i = 0; i < 4; i++) final_digits[i] = c;
+                 } else { 
+                     uint8_t start = rand() % 11; 
+                     final_digits[0] = start;
+                     final_digits[1] = start + 1;
+                     final_digits[2] = start + 2;
+                     final_digits[3] = start + 3;
+                 }
+             } else {
+                 for (int i = 0; i < 4; i++) final_digits[i] = rand() % 14;
+             }
+
+            for (int i = 0; i < 4; i++) locked[i] = 0; 
+             is_animating = 1;
+             anim_stage = 0;
+             anim_counter = 0;
+             roll_counter = 0;
+
+             PTD->PSOR = (1 << LED1_PIN) | (1 << LED2_PIN) | (1 << LED3_PIN) | (1 << LED4_PIN);
+         }
+
+         last_b1 = cur_b1; last_b2 = cur_b2; last_b3 = cur_b3;
+
+        if (is_animating) {
+             roll_counter++;
+             anim_counter++;
+
+            if (roll_counter > 5) { 
+                 led_blink_state = !led_blink_state; 
+                 for (int i = 0; i < 4; i++) {
+                     if (!locked[i]) {
+                         current_digits[i] = rand() % 14; 
+                         if (led_blink_state) PTD->PCOR = (1 << ledPins[i]); 
+                         else PTD->PSOR = (1 << ledPins[i]);                 
+                     }
+                 }
+                 if (sfxType != 2U) {
+                     PlaySfx(1U);
+                 }
+                 roll_counter = 0;
+             }
+
+            if (anim_counter > 100) { 
+                 anim_counter = 0;
+
+                 int lock_index = 3 - anim_stage; 
+                 locked[lock_index] = 1; 
+                 current_digits[lock_index] = final_digits[lock_index];
+
+                 PTD->PCOR = (1 << ledPins[lock_index]); 
+
+                 if (anim_stage < 3) {
+                     PlaySfx(2U);
+                 } else {
+                     is_animating = 0; 
+
+                     uint8_t is_straight = (final_digits[0]+1 == final_digits[1]) && 
+                                           (final_digits[1]+1 == final_digits[2]) && 
+                                           (final_digits[2]+1 == final_digits[3]);
+                     uint8_t is_quad = (final_digits[0] == final_digits[1]) && 
+                                       (final_digits[1] == final_digits[2]) && 
+                                       (final_digits[2] == final_digits[3]);
+
+                     if (is_straight || is_quad) {
+                         result_state = 1; 
+                         StartSong();
+                     } else {
+                         result_state = 3; 
+                         PlaySfx(2U);
+                     }
+                     result_timer = 0;
+                 }
+                 anim_stage++;
+             }
+         }
+
+        // --- จัดการสถานะและข้อความแสดงผลเมื่อชนะหรือแพ้ ---
+         if (result_state == 1) {
+             result_timer++;
+             if ((result_timer % 20) < 10) {
+                 for (int i = 0; i < 4; i++) display_bytes[i] = numMap[current_digits[i]];
+             } else {
+                 for (int i = 0; i < 4; i++) display_bytes[i] = 0xFF; 
+             }
+
+            if (result_timer >= 300) {
+                 result_state = 2;
+                 result_timer = 0;
+             }
+         } 
+         else if (result_state == 2) {
+             result_timer++;
+             if (result_timer < 200) {
+                 display_bytes[0] = 0xE1; // J
+                 display_bytes[1] = 0x88; // A
+                 display_bytes[2] = 0xC6; // C
+                 display_bytes[3] = 0x89; // K
+             } else if (result_timer < 250) {
+                 display_bytes[0] = 0xFF; display_bytes[1] = 0xFF; display_bytes[2] = 0xFF; display_bytes[3] = 0xFF;
+             } else if (result_timer < 450) {
+                 display_bytes[0] = 0x8C; // P
+                 display_bytes[1] = 0xA3; // o
+                 display_bytes[2] = 0x87; // t
+                 display_bytes[3] = 0x7F; // !
+             } else if (result_timer < 500) {
+                 display_bytes[0] = 0xFF; display_bytes[1] = 0xFF; display_bytes[2] = 0xFF; display_bytes[3] = 0xFF;
+             } else {
+                 result_timer = 0; 
+             }
+         } 
+         else if (result_state == 3) {
+             result_timer++;
+             for (int i = 0; i < 4; i++) {
+                 display_bytes[i] = numMap[current_digits[i]];
+             }
+
+            if (result_timer >= 300) {
+                 result_state = 4;
+                 result_timer = 0;
+             }
+         }
+         else if (result_state == 4) {
+             result_timer++;
+             if (result_timer < 200) {
+                 display_bytes[0] = 0xFF; 
+                 display_bytes[1] = 0xAB; // n
+                 display_bytes[2] = 0xA3; // o
+                 display_bytes[3] = 0xFF; 
+             } else if (result_timer < 250) {
+                 display_bytes[0] = 0xFF; display_bytes[1] = 0xFF; display_bytes[2] = 0xFF; display_bytes[3] = 0xFF;
+             } else if (result_timer < 450) {
+                 display_bytes[0] = 0xC7; // L
+                 display_bytes[1] = 0xE3; // u
+                 display_bytes[2] = 0xA7; // c
+                 display_bytes[3] = 0x89; // k
+             } else if (result_timer < 500) {
+                 display_bytes[0] = 0xFF; display_bytes[1] = 0xFF; display_bytes[2] = 0xFF; display_bytes[3] = 0xFF;
+             } else {
+                 result_timer = 0; 
+             }
+         }
+         else {
+             for (int i = 0; i < 4; i++) {
+                 display_bytes[i] = numMap[current_digits[i]];
+             }
+         }
+
+        // --- ส่งข้อมูลไปแสดงผลบนจอ 7-Segment ---
+         for (int i = 0; i < 4; i++) {
+             PTB->PCOR = (1 << LATCH_PIN); 
+             shift_out(0xFF); 
+             shift_out(0x00); 
+             PTB->PSOR = (1 << LATCH_PIN);
+
+            PTB->PCOR = (1 << LATCH_PIN); 
+             shift_out(display_bytes[i]);  
+             shift_out(digitMap[i]);       
+             PTB->PSOR = (1 << LATCH_PIN); 
+
+             delay_short(5000); 
+         }
+
+        if (songPlaying) UpdateSong();
+         else UpdateSfx();
+     }
+ }
